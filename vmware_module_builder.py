@@ -1378,8 +1378,8 @@ def ask_optimization_mode(cpu: CpuFeatures) -> bool:
     make_vars  = [f for f in opt_flags[1:] if not f.startswith("ARCH_FLAGS")]
     arch_flags = next((f.split("=", 1)[1] for f in opt_flags if f.startswith("ARCH_FLAGS")), "")
 
-    print("  1) Vanilla  — standard VMware compilation, portable")
-    print("  2) Optimized — modules only work on this CPU architecture (default)")
+    print("  1) Vanilla  — standard VMware compilation, portable (default, recommended)")
+    print("  2) Optimized — modules only work on this CPU architecture (risky: -ffast-math)")
     print(f"       Flags that will be applied:")
     if arch_flags:
         print(f"         GCC  : {arch_flags} -O3 -ffast-math -fno-strict-aliasing")
@@ -1387,10 +1387,10 @@ def ask_optimization_mode(cpu: CpuFeatures) -> bool:
     print(f"         Cores: {cores_flag}")
     print()
     try:
-        choice = input("  Select [1/2, default=2]: ").strip()
+        choice = input("  Select [1/2, default=1]: ").strip()
     except (EOFError, KeyboardInterrupt):
-        choice = "2"
-    return choice != "1"
+        choice = "1"
+    return choice == "2"
 
 
 def make_flags(optimized: bool, cpu: CpuFeatures) -> list[str]:
@@ -1505,6 +1505,42 @@ def _print_manual_header_hint(kver: KernelVersion, distro: "Distro"):
         print(f"  Install kernel headers for {k} using your package manager.")
 
 
+def kernel_uses_clang(kver: KernelVersion) -> bool:
+    """True if the running kernel was built with clang (CachyOS default).
+    Out-of-tree modules must use the same toolchain (LLVM=1), otherwise gcc
+    chokes on clang-only flags (-mllvm, -fsplit-lto-unit, -fms-anonymous-structs...).
+    """
+    for cfg in (Path(f"/lib/modules/{kver.raw}/build/.config"),
+                Path(f"/usr/lib/modules/{kver.raw}/build/.config")):
+        if cfg.exists():
+            try:
+                return "CONFIG_CC_IS_CLANG=y" in cfg.read_text(errors="replace")
+            except Exception:
+                pass
+    # Fallback: kernel version string / compiler comment in /proc/version
+    try:
+        return "clang" in Path("/proc/version").read_text().lower()
+    except Exception:
+        return False
+
+
+def llvm_make_args(kver: KernelVersion) -> list[str]:
+    return ["LLVM=1"] if kernel_uses_clang(kver) else []
+
+
+def check_llvm_toolchain(kver: KernelVersion):
+    """Abort early if the kernel is clang-built but clang/ld.lld are missing."""
+    if not kernel_uses_clang(kver):
+        info("Kernel built with GCC: using default toolchain")
+        return
+    missing = [t for t in ("clang", "ld.lld", "llvm-objdump") if not shutil.which(t)]
+    if missing:
+        err(f"Kernel is clang-built but missing tools: {', '.join(missing)}")
+        print("  sudo pacman -S --needed clang lld llvm")
+        sys.exit(1)
+    ok("Kernel built with clang: will build modules with LLVM=1")
+
+
 def build_module(module: str, build_dir: Path, kver: KernelVersion, extra_flags: list) -> bool:
     section(f"Building {module}")
     module_dir = build_dir / f"{module}-only"
@@ -1513,7 +1549,7 @@ def build_module(module: str, build_dir: Path, kver: KernelVersion, extra_flags:
         return False
 
     result = run(
-        ["make", f"VM_UNAME={kver.raw}"] + extra_flags,
+        ["make"] + llvm_make_args(kver) + [f"VM_UNAME={kver.raw}"] + extra_flags,
         cwd=str(module_dir),
     )
     if result.returncode != 0:
@@ -2003,6 +2039,8 @@ def main():
     if not check_kernel_headers(kver, distro):
         sys.exit(1)
 
+    check_llvm_toolchain(kver)
+
     check_vmware_version()
     check_vmware_sources()
     check_vmware_config()
@@ -2074,7 +2112,7 @@ def main():
         info("Cleaning build artifacts before repacking...")
         for module in ["vmmon", "vmnet"]:
             module_dir = build_dir / f"{module}-only"
-            run(["make", "clean"], cwd=str(module_dir))
+            run(["make"] + llvm_make_args(kver) + ["clean"], cwd=str(module_dir))
 
         for module in ["vmmon", "vmnet"]:
             tarball = build_dir / f"{module}.tar"
